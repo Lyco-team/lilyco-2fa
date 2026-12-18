@@ -25,14 +25,27 @@ UI：lilyco-ui（Clarity 外壳与配色，`@lyco-team/lilyco-ui`，`~/code/lily
 
 > 注意：密码哈希目前是直接 SHA-256（服务端另有 2FA 保护）。如需更严格的离线防护，可升级为 PBKDF2/Argon2。
 
-## 本地开发
+## 本地开发（快速）
 
-```sh
-cd ~/code/lilyco-2fa
-npm install
-npm run dev          # vite 前端（API 走 `wrangler dev`）
-npx wrangler dev      # Worker + API 本地模式
-```
+只想在本机用：打开 https://2fa.lilyco42.top 或本地 `index.html` 入口，数据只保存在浏览器里，不需要账号。
+
+## 架构
+
+前端 React 19 + Vite，UI 使用 lilyco-ui 的 Clarity 样式；后端是单个 Cloudflare Worker（`worker/index.ts`），静态资源、API、OAuth/OIDC 端点一体部署，数据存 KV `USERS`。
+
+## 注册与限流
+
+用户名不存在时自动注册。为防滥用：同一 IP 每小时最多注册 5 个账号（`rg:<ip>`）；登录失败同时按 IP（`rl:<ip>`）和用户名（`rlu:<用户名>`）计数，1 小时窗口内 8 次后锁定。
+
+## 部署
+
+部署方式见下方「部署」一节；运行时的访问方式见文件开头。
+
+## 说明
+
+- 主密码或密码忘记无法找回；2FA 验证器丢失时用恢复码。
+- 统一账号登录走 lilyco42.top 签发方（`LILYCO_ISSUER`），需在该方登记回调。
+
 
 ## 部署
 

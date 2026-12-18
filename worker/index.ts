@@ -220,6 +220,17 @@ async function clearFails(env: Env, ip: string, username?: string) {
   if (username) await env.USERS.delete(`rlu:${username}`);
 }
 
+/* Registration limit: account creation is open, but a single IP cannot mint
+ * accounts endlessly (each registration burns MAX_REG_PER_IP in the window). */
+const MAX_REG_PER_IP = 5;
+async function registrationBlocked(env: Env, ip: string): Promise<boolean> {
+  return Number((await env.USERS.get(`rg:${ip}`)) ?? 0) >= MAX_REG_PER_IP;
+}
+async function noteRegistration(env: Env, ip: string) {
+  const n = Number((await env.USERS.get(`rg:${ip}`)) ?? 0) + 1;
+  await env.USERS.put(`rg:${ip}`, String(n), { expirationTtl: WINDOW_SEC });
+}
+
 /* ---------------- recovery codes ---------------- */
 const ALNUM = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /** Recovery codes are hashed and compared in normalized form (no spaces/ dashes, uppercase). */
@@ -275,6 +286,10 @@ async function handleBegin(env: Env, req: Request): Promise<Response> {
   const existing = await loadUser(env, username);
   const pwHash = await sha256hex(`pw:${username}:${password}`);
   if (!existing) {
+    if (await registrationBlocked(env, ip)) {
+      return json({ error: "注册过于频繁，请稍后再试" }, 429);
+    }
+    await noteRegistration(env, ip);
     // registration: create the account with a fresh TOTP secret + recovery codes
     const user: User = {
       username,

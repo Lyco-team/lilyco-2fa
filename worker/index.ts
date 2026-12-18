@@ -199,15 +199,25 @@ function validUsername(u: unknown): u is string {
 }
 
 /* ---------------- rate limit ---------------- */
-async function tooManyFails(env: Env, ip: string): Promise<boolean> {
-  return Number((await env.USERS.get(`rl:${ip}`)) ?? 0) >= MAX_FAILS;
+// Counted per IP *and* per username: an attacker who rotates IPs still hits the
+// per-account limit, and one IP hammering many accounts still hits the IP limit.
+async function isThrottled(env: Env, ip: string, username?: string): Promise<boolean> {
+  const ipCount = Number((await env.USERS.get(`rl:${ip}`)) ?? 0);
+  if (ipCount >= MAX_FAILS) return true;
+  if (username) return Number((await env.USERS.get(`rlu:${username}`)) ?? 0) >= MAX_FAILS;
+  return false;
 }
-async function noteFail(env: Env, ip: string) {
-  const n = Number((await env.USERS.get(`rl:${ip}`)) ?? 0) + 1;
-  await env.USERS.put(`rl:${ip}`, String(n), { expirationTtl: WINDOW_SEC });
+async function noteFail(env: Env, ip: string, username?: string) {
+  const ipN = Number((await env.USERS.get(`rl:${ip}`)) ?? 0) + 1;
+  await env.USERS.put(`rl:${ip}`, String(ipN), { expirationTtl: WINDOW_SEC });
+  if (username) {
+    const userN = Number((await env.USERS.get(`rlu:${username}`)) ?? 0) + 1;
+    await env.USERS.put(`rlu:${username}`, String(userN), { expirationTtl: WINDOW_SEC });
+  }
 }
-async function clearFails(env: Env, ip: string) {
+async function clearFails(env: Env, ip: string, username?: string) {
   await env.USERS.delete(`rl:${ip}`);
+  if (username) await env.USERS.delete(`rlu:${username}`);
 }
 
 /* ---------------- recovery codes ---------------- */
@@ -255,8 +265,10 @@ async function handleSession(env: Env, req: Request): Promise<Response> {
 /** First step of both login and registration: username + password. */
 async function handleBegin(env: Env, req: Request): Promise<Response> {
   const ip = req.headers.get("cf-connecting-ip") ?? "0";
-  if (await tooManyFails(env, ip)) return json({ error: "尝试次数过多，请稍后再试" }, 429);
   const { username, password } = await body<{ username?: string; password?: string }>(req);
+  if (await isThrottled(env, ip, validUsername(username) ? username : undefined)) {
+    return json({ error: "尝试次数过多，请稍后再试" }, 429);
+  }
   if (!validUsername(username) || !password || password.length < 8) {
     return json({ error: "用户名需 3-32 位小写字母/数字，密码至少 8 位" }, 400);
   }
@@ -286,7 +298,7 @@ async function handleBegin(env: Env, req: Request): Promise<Response> {
   }
   const stored = await env.USERS.get(`pw:${username}`);
   if (!stored || !timingSafeEqual(stored, pwHash)) {
-    await noteFail(env, ip);
+    await noteFail(env, ip, username);
     return json({ error: "用户名或密码错误" }, 401);
   }
   const pending = await sign(env, { u: username, exp: Math.floor(Date.now() / 1000) + 900, flow: "login" });
@@ -308,9 +320,9 @@ function otpauthUri(env: Env, user: User): string {
 /** Second step: TOTP code (or recovery code) → session. */
 async function handleVerify(env: Env, req: Request): Promise<Response> {
   const ip = req.headers.get("cf-connecting-ip") ?? "0";
-  if (await tooManyFails(env, ip)) return json({ error: "尝试次数过多，请稍后再试" }, 429);
   const pending = await unsign<Pending>(env, parseCookies(req.headers.get("cookie"))[PENDING_COOKIE]);
   if (!pending) return json({ error: "登录流程已过期，请重新开始" }, 401);
+  if (await isThrottled(env, ip, pending.u)) return json({ error: "尝试次数过多，请稍后再试" }, 429);
   const { code } = await body<{ code?: string }>(req);
   const user = await loadUser(env, pending.u);
   if (!user || !code) return json({ error: "缺少验证码" }, 400);
@@ -333,10 +345,10 @@ async function handleVerify(env: Env, req: Request): Promise<Response> {
     }
   }
   if (!ok) {
-    await noteFail(env, ip);
+    await noteFail(env, ip, user.username);
     return json({ error: "验证码不正确或已使用" }, 401);
   }
-  await clearFails(env, ip);
+  await clearFails(env, ip, user.username);
   const session = await sign(env, { u: user.username, exp: Math.floor(Date.now() / 1000) + SESSION_TTL });
   const h = new Headers({ "content-type": "application/json" });
   h.append("set-cookie", cookie(SESSION_COOKIE, session, SESSION_TTL, env.APP_ORIGIN));
@@ -473,8 +485,10 @@ async function handlePasskeyLoginOptions(req: Request, env: Env): Promise<Respon
 
 async function handlePasskeyLoginVerify(req: Request, env: Env): Promise<Response> {
   const ip = req.headers.get("cf-connecting-ip") ?? "0";
-  if (await tooManyFails(env, ip)) return json({ error: "尝试次数过多，请稍后再试" }, 429);
   const { username, response } = await body<{ username?: string; response?: { id?: string } }>(req);
+  if (await isThrottled(env, ip, validUsername(username) ? username : undefined)) {
+    return json({ error: "尝试次数过多，请稍后再试" }, 429);
+  }
   if (!validUsername(username) || !response?.id) return json({ error: "请求无效" }, 400);
   const user = await loadUser(env, username);
   const passkey = user?.passkeys.find(p => p.id === response.id);
@@ -493,11 +507,11 @@ async function handlePasskeyLoginVerify(req: Request, env: Env): Promise<Respons
     if (!result.verified) return json({ error: "通行密钥验证失败" }, 401);
     passkey.counter = result.authenticationInfo.newCounter;
     await saveUser(env, user);
-    await clearFails(env, ip);
+    await clearFails(env, ip, username);
     const session = await sign(env, { u: username, exp: Math.floor(Date.now() / 1000) + SESSION_TTL });
     return json({ ok: true }, 200, { "set-cookie": cookie(SESSION_COOKIE, session, SESSION_TTL, env.APP_ORIGIN) });
   } catch (e) {
-    await noteFail(env, ip);
+    await noteFail(env, ip, username);
     return json({ error: "通行密钥验证失败：" + (e as Error).message }, 401);
   }
 }

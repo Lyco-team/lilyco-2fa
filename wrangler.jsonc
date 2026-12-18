@@ -17,6 +17,8 @@
   "vars": {
     "APP_ORIGIN": "https://2fa.lilyco42.top",
     "RP_ID": "2fa.lilyco42.top",
-    "RP_NAME": "Lilyco"
+    "RP_NAME": "Lilyco",
+    "LILYCO_ISSUER": "https://moji.lilyco42.top/api/lilyco",
+    "LILYCO_CLIENT_ID": "2fa"
   }
 }

@@ -77,6 +77,16 @@ function LoginFlow({ onDone }: { onDone: () => void }) {
     }
   }
 
+  async function withLilyco() {
+    setError("");
+    try {
+      const r = await api<{ url: string }>("/api/lyco/start", "POST");
+      location.href = r.url;
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   if (step === "register") {
     return (
       <div className="card col">
@@ -113,6 +123,9 @@ function LoginFlow({ onDone }: { onDone: () => void }) {
           </label>
           <button className="lc-trigger btn-primary" disabled={busy}>
             {busy ? "请稍候…" : "继续"}
+          </button>
+          <button type="button" className="lc-trigger" onClick={withLilyco}>
+            <ShieldCheck size={16} /> 使用 lilyco42.top 账号登录
           </button>
           {canPasskey && (
             <button type="button" className="lc-trigger" onClick={withPasskey} disabled={!username}>
@@ -285,6 +298,13 @@ export default function App() {
   const params = useMemo(() => new URLSearchParams(location.search), []);
 
   const reload = useCallback(() => {
+    if (params.get("lyco") === "1") {
+      api("/api/lyco/callback" + location.search.replace(/^\?lyco=1&?/, "?").replace(/^$/, ""))
+        .then(() => api<Session>("/api/session"))
+        .then(r => setSession(r && r.username ? r : null))
+        .catch(() => setSession(null));
+      return;
+    }
     api<Session>("/api/session")
       .then(r => {
         setSession(r && r.username ? r : null);

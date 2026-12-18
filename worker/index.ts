@@ -20,6 +20,9 @@ export interface Env {
   RP_ID: string;
   RP_NAME: string;
   SESSION_SECRET: string;
+  /** Unified Lilyco account issuer (moji). When set, users sign in with the shared account. */
+  LILYCO_ISSUER?: string;
+  LILYCO_CLIENT_ID?: string;
 }
 
 /* ---------------- cookies ---------------- */
@@ -518,6 +521,76 @@ async function handleRecoveryRotate(req: Request, env: Env): Promise<Response> {
   return json({ codes });
 }
 
+/* ---------------- unified Lilyco account (moji issuer) ---------------- */
+/**
+ * When LILYCO_ISSUER is configured, users sign in with their existing
+ * lilyco42.top account instead of a local password. The issuer verifies the
+ * user (email code / password on moji) and hands back a stable UUID; that UUID,
+ * prefixed with `lyco:`, becomes the local account key, so the same person has
+ * the same account everywhere in the ecosystem.
+ *
+ * Issuer contract (see lilyco-account-kit/docs/lilyco-resource-account.md):
+ *   GET  {ISSUER}/authorize?client_id&state&code_challenge   (S256, 43-char b64url)
+ *        -> 303 {registered callback}?code&state
+ *   POST {ISSUER}/token  {client_id, code, code_verifier} -> {id: "<uuid>"}
+ */
+function unifiedEnabled(env: Env): boolean {
+  return !!(env.LILYCO_ISSUER && env.LILYCO_CLIENT_ID);
+}
+const lycoKey = (uuid: string) => `lyco:${uuid.toLowerCase()}`;
+const LYCO_CB_COOKIE = "2fa_lyco_cb";
+const b64u = (b: Uint8Array) => b64urlEncode(b);
+const randomB64u = (n = 32) => b64u(crypto.getRandomValues(new Uint8Array(n)));
+
+async function handleLycoStart(env: Env, req: Request): Promise<Response> {
+  if (!unifiedEnabled(env)) return json({ error: "未配置统一账号" }, 503);
+  const state = randomB64u(32);
+  const verifier = randomB64u(32);
+  const challenge = await sha256b64url(verifier);
+  const target = new URL(`${env.LILYCO_ISSUER}/authorize`);
+  target.searchParams.set("client_id", env.LILYCO_CLIENT_ID!);
+  target.searchParams.set("state", state);
+  target.searchParams.set("code_challenge", challenge);
+  const payload = await sign(env, { s: state, v: verifier, exp: Math.floor(Date.now() / 1000) + 600 });
+  return json({ url: target.toString() }, 200, {
+    "set-cookie": cookie(LYCO_CB_COOKIE, payload, 600, env.APP_ORIGIN),
+  });
+}
+
+async function handleLycoCallback(env: Env, req: Request): Promise<Response> {
+  if (!unifiedEnabled(env)) return json({ error: "未配置统一账号" }, 503);
+  const q = new URL(req.url).searchParams;
+  const code = q.get("code") ?? "";
+  const state = q.get("state") ?? "";
+  const pending = await unsign<{ s: string; v: string }>(env, parseCookies(req.headers.get("cookie"))[LYCO_CB_COOKIE]);
+  if (!pending || !code || !timingSafeEqual(state, pending.s)) {
+    return json({ error: "统一登录已失效，请重试" }, 401);
+  }
+  const res = await fetch(`${env.LILYCO_ISSUER}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_id: env.LILYCO_CLIENT_ID, code, code_verifier: pending.v }),
+  });
+  const data = await res.json().catch(() => ({})) as { id?: string; error?: string };
+  if (!res.ok || typeof data.id !== "string" || !/^[0-9a-f-]{36}$/i.test(data.id)) {
+    return json({ error: data.error ?? "统一登录失败" }, 401);
+  }
+  const username = lycoKey(data.id);
+  if (!(await loadUser(env, username))) {
+    await env.USERS.put(`pw:${username}`, await sha256hex(`lyco:${data.id}:${env.SESSION_SECRET}`));
+    await saveUser(env, {
+      username, createdAt: Date.now(),
+      totpSecret: base32Encode(crypto.getRandomValues(new Uint8Array(20))),
+      recovery: [], passkeys: [], entries: [], grants: [],
+    });
+  }
+  const session = await sign(env, { u: username, exp: Math.floor(Date.now() / 1000) + SESSION_TTL });
+  const h = new Headers({ "content-type": "application/json" });
+  h.append("set-cookie", cookie(SESSION_COOKIE, session, SESSION_TTL, env.APP_ORIGIN));
+  h.append("set-cookie", cookie(LYCO_CB_COOKIE, "", 0, env.APP_ORIGIN));
+  return new Response(JSON.stringify({ ok: true, username }), { status: 200, headers: h });
+}
+
 /* ---------------- OAuth 2.0 / OIDC provider ---------------- */
 /**
  * Third-party apps log in through this service:
@@ -840,6 +913,8 @@ export default {
         if (p === "/api/passkey/register/verify" && m === "POST") return await handlePasskeyRegisterVerify(req, env);
         if (p === "/api/passkey/login/options" && m === "POST") return await handlePasskeyLoginOptions(req, env);
         if (p === "/api/passkey/login/verify" && m === "POST") return await handlePasskeyLoginVerify(req, env);
+        if (p === "/api/lyco/start" && m === "POST") return await handleLycoStart(env, req);
+        if (p === "/api/lyco/callback" && m === "GET") return await handleLycoCallback(env, req);
         if (p === "/api/recovery/rotate" && m === "POST") return await handleRecoveryRotate(req, env);
         if (p === "/api/clients" && (m === "GET" || m === "POST")) return await handleClients(req, env);
         const clientMatch = p.match(/^\/api\/clients\/([\w-]{1,64})$/);

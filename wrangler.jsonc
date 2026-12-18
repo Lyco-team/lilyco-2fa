@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lilyco-2fa",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [
+    { "pattern": "2fa.lilyco42.top", "custom_domain": true }
+  ],
+  "kv_namespaces": [
+    { "binding": "USERS", "id": "536d27f4d2a14c63a51c27832ff82489" }
+  ],
+  "vars": {
+    "APP_ORIGIN": "https://2fa.lilyco42.top",
+    "RP_ID": "2fa.lilyco42.top",
+    "RP_NAME": "Lilyco"
+  }
+}
